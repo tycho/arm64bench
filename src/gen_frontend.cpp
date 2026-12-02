@@ -12,7 +12,8 @@
 // Zero idioms: `add x0, x0, x20 ; eor x0, x0, x0` alternating. If EOR is
 // recognised as producing zero regardless of its input, the ADD depends
 // only on a constant and the pair costs ~1 clk (0.5 clk/insn); if not, the
-// pair is a real 2-instruction chain (1 clk/insn).
+// pair is a real 2-instruction chain (1 clk/insn). The MUL-group rows below
+// make the same question a multiply's latency wide (see there).
 //
 // Fusion: the pair test runs N independent (A;B) pairs per iteration and
 // reports clk per *pair*. The two single tests report clk per instruction
@@ -132,6 +133,78 @@ static void run_zero_idiom_tests(const BenchmarkParams& base, uint64_t loops, ui
             [zero, add](a64::Assembler& a, uint32_t u) { if (u & 1) zero(a); else add(a); });
         snprintf(name, sizeof(name), "%-19s (%ux; 0.5=idiom, 1.0=chain)", id.label, u2);
         run_one(name, fn, params_for(base, loops, u2));
+    }
+}
+
+// ── Zeroing forms behind a multiply ──────────────────────────────────────────
+//
+// Which ways of writing zero wait for the register's old value. Each group is
+// `MUL x0, x0, x20; <zero x0>; ADD x0, x0, x21`, chained through x0. A form
+// that ignores its input takes the MUL off the chain: the next group's MUL
+// waits only for the zero and the ADD, and groups overlap (well under 1 clk
+// each). A form that reads x0 chains MUL + zero + ADD (MUL latency + 2).
+// The MUL makes the difference a multiply's latency, not the one clock the
+// ADD;EOR rows above have to resolve.
+//
+// M5, M3 and Oryon (X2) alike: only MOV from the zero register and MOVZ #0
+// break the chain (0.3-0.6 clk a group); EOR, SUB, AND with xzr, BIC and SUBS
+// of a register with itself all read it (MUL + 1 + 1). A translator lowering
+// x86's `xor r, r` must emit `mov wN, wzr`, not `eor wN, wN, wN`.
+// Vector rows: the same with MUL v0.4s / ADD v0.4s.
+
+static void run_zeroing_form_tests(const BenchmarkParams& base, uint64_t loops) {
+    char name[96];
+    constexpr uint32_t kGroups = 16;
+
+    struct Form { const char* label; void (*zero)(a64::Assembler&); };
+    const Form scalar[] = {
+        { "(none: MUL, ADD)",   [](a64::Assembler&) {} },
+        { "MOV x0, xzr",        [](a64::Assembler& a) { a.mov(x0, xzr); } },
+        { "MOV w0, wzr",        [](a64::Assembler& a) { a.mov(w0, wzr); } },
+        { "MOVZ x0, #0",        [](a64::Assembler& a) { a.movz(x0, Imm(0)); } },
+        { "MOVZ w0, #0",        [](a64::Assembler& a) { a.movz(w0, Imm(0)); } },
+        { "EOR x0, x0, x0",     [](a64::Assembler& a) { a.eor(x0, x0, x0); } },
+        { "EOR w0, w0, w0",     [](a64::Assembler& a) { a.eor(w0, w0, w0); } },
+        { "SUB x0, x0, x0",     [](a64::Assembler& a) { a.sub(x0, x0, x0); } },
+        { "SUB w0, w0, w0",     [](a64::Assembler& a) { a.sub(w0, w0, w0); } },
+        { "AND x0, x0, xzr",    [](a64::Assembler& a) { a.and_(x0, x0, xzr); } },
+        { "BIC x0, x0, x0",     [](a64::Assembler& a) { a.bic(x0, x0, x0); } },
+        { "SUBS w0, w0, w0",    [](a64::Assembler& a) { a.subs(w0, w0, w0); } },
+        { "EOR w0,w0,w0; CMP",  [](a64::Assembler& a) { a.eor(w0, w0, w0); a.cmp(w0, Imm(0)); } },
+    };
+    for (const Form& f : scalar) {
+        auto zero = f.zero;
+        auto fn = build_loop(loops, kGroups,
+            [](a64::Assembler& a) { a.mov(x0, Imm(1)); a.mov(x20, Imm(3)); a.mov(x21, Imm(5)); },
+            [zero](a64::Assembler& a, uint32_t) {
+                a.mul(x0, x0, x20);
+                zero(a);
+                a.add(x0, x0, x21);
+            });
+        snprintf(name, sizeof(name), "MUL; %-18s; ADD (clk/group)", f.label);
+        run_one(name, fn, params_for(base, loops, kGroups));
+    }
+
+    const Form vector[] = {
+        { "(none: MUL, ADD)",   [](a64::Assembler&) {} },
+        { "MOVI v0.2d, #0",     [](a64::Assembler& a) { a.movi(v0.d2(), Imm(0)); } },
+        { "MOVI v0.16b, #0",    [](a64::Assembler& a) { a.movi(v0.b16(), Imm(0)); } },
+        { "FMOV d0, xzr",       [](a64::Assembler& a) { a.fmov(d0, xzr); } },
+        { "EOR v0, v0, v0",     [](a64::Assembler& a) { a.eor(v0.b16(), v0.b16(), v0.b16()); } },
+        { "SUB v0.4s,v0,v0",    [](a64::Assembler& a) { a.sub(v0.s4(), v0.s4(), v0.s4()); } },
+        { "BIC v0, v0, v0",     [](a64::Assembler& a) { a.bic(v0.b16(), v0.b16(), v0.b16()); } },
+    };
+    for (const Form& f : vector) {
+        auto zero = f.zero;
+        auto fn = build_loop(loops, kGroups,
+            [](a64::Assembler& a) { a.movi(v0.s4(), Imm(1)); a.movi(v1.s4(), Imm(3)); a.movi(v2.s4(), Imm(5)); },
+            [zero](a64::Assembler& a, uint32_t) {
+                a.mul(v0.s4(), v0.s4(), v1.s4());
+                zero(a);
+                a.add(v0.s4(), v0.s4(), v2.s4());
+            });
+        snprintf(name, sizeof(name), "MUL.4s; %-16s; ADD (clk/group)", f.label);
+        run_one(name, fn, params_for(base, loops, kGroups));
     }
 }
 
@@ -367,6 +440,9 @@ void run_frontend_tests(const BenchmarkParams& base_params) {
 
     section("Zero idioms (dependency breaking)");
     run_zero_idiom_tests(base_params, loops, unroll);
+
+    section("Zeroing forms behind a MUL (which wait for the old value)");
+    run_zeroing_form_tests(base_params, loops / 4);
 
     section("Macro-op fusion (pairs/clk vs singles)");
     run_fusion_tests(base_params, loops, unroll);
