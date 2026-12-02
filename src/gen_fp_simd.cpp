@@ -1112,6 +1112,81 @@ static void run_popcount_idiom_tests(const BenchmarkParams& base,
 // Public entry point
 // ════════════════════════════════════════════════════════════════════════════
 
+// ════════════════════════════════════════════════════════════════════════════
+// Section: permutes (TBL against the one-instruction forms)
+// ════════════════════════════════════════════════════════════════════════════
+//
+// A translator can lower a fixed byte shuffle (x86 PSHUFD/PSHUFB with a
+// constant) to TBL with the index in a register, or search for a ZIP / UZP /
+// TRN / EXT / REV / DUP / INS that does it in one instruction. This prices
+// both: latency through the shuffled register, and throughput over
+// independent chains. TBL's index (v28) reverses the bytes, so every lane
+// moves.
+//
+// Oryon (X2, Windows micro): TBL of one register, ZIP, TRN, UZP, EXT, REV64,
+// DUP and INS all ~2 clk latency, 4 per clk; no reason to avoid TBL there.
+
+static void load_tbl_index(a64::Assembler& a, const Vec& idx) {
+    a.mov(x9, Imm(0x08090A0B0C0D0E0Full));
+    a.fmov(idx.d(), x9);
+    a.mov(x9, Imm(0x0001020304050607ull));
+    a.ins(idx.d(1), x9);
+}
+
+static void run_permute_tests(const BenchmarkParams& base, uint64_t loops, uint32_t unroll) {
+    char name[96];
+    const Vec idx = vr(20);   // v28
+
+    struct Perm { const char* label; void (*op)(a64::Assembler&, const Vec&, const Vec&); };
+    static const Perm perms[] = {
+        { "TBL  16b, 1 reg",  [](a64::Assembler& a, const Vec& d, const Vec& i) { a.tbl(d.b16(), d.b16(), i.b16()); } },
+        { "TBX  16b, 1 reg",  [](a64::Assembler& a, const Vec& d, const Vec& i) { a.tbx(d.b16(), d.b16(), i.b16()); } },
+        { "ZIP1 4s",          [](a64::Assembler& a, const Vec& d, const Vec&)   { a.zip1(d.s4(), d.s4(), d.s4()); } },
+        { "ZIP2 4s",          [](a64::Assembler& a, const Vec& d, const Vec&)   { a.zip2(d.s4(), d.s4(), d.s4()); } },
+        { "UZP1 4s",          [](a64::Assembler& a, const Vec& d, const Vec&)   { a.uzp1(d.s4(), d.s4(), d.s4()); } },
+        { "TRN1 8h",          [](a64::Assembler& a, const Vec& d, const Vec&)   { a.trn1(d.h8(), d.h8(), d.h8()); } },
+        { "EXT  16b, #8",     [](a64::Assembler& a, const Vec& d, const Vec&)   { a.ext(d.b16(), d.b16(), d.b16(), Imm(8)); } },
+        { "REV64 4s",         [](a64::Assembler& a, const Vec& d, const Vec&)   { a.rev64(d.s4(), d.s4()); } },
+        { "DUP  4s, s[1]",    [](a64::Assembler& a, const Vec& d, const Vec&)   { a.dup(d.s4(), d.s(1)); } },
+        { "INS  s[1], s[0]",  [](a64::Assembler& a, const Vec& d, const Vec&)   { a.ins(d.s(1), d.s(0)); } },
+        { "ORR  16b (MOV)",   [](a64::Assembler& a, const Vec& d, const Vec&)   { a.orr(d.b16(), d.b16(), d.b16()); } },
+    };
+
+    for (const Perm& p : perms) {
+        auto op = p.op;
+        auto fn = build_loop(loops, unroll,
+            [idx](a64::Assembler& a) { load_tbl_index(a, idx); a.movi(vr(0).s4(), Imm(1)); },
+            [op, idx](a64::Assembler& a, uint32_t) { op(a, vr(0), idx); });
+        snprintf(name, sizeof(name), "%-16s latency   (%ux unroll)", p.label, unroll);
+        run_one(name, fn, params_for(base, loops, unroll));
+    }
+    // TBL / TBX over two table registers (v0, v1): latency through v0.
+    {
+        auto fn = build_loop(loops, unroll,
+            [idx](a64::Assembler& a) {
+                load_tbl_index(a, idx);
+                a.movi(vr(0).s4(), Imm(1));
+                a.movi(vr(1).s4(), Imm(2));
+            },
+            [idx](a64::Assembler& a, uint32_t) { a.tbl(v0.b16(), v0.b16(), v1.b16(), idx.b16()); });
+        snprintf(name, sizeof(name), "%-16s latency   (%ux unroll)", "TBL  16b, 2 regs", unroll);
+        run_one(name, fn, params_for(base, loops, unroll));
+    }
+
+    static const uint32_t kPermChains[] = { 4, 8, 12 };
+    for (const Perm& p : perms) {
+        auto op = p.op;
+        char prefix[48];
+        snprintf(prefix, sizeof(prefix), "%-16s tput", p.label);
+        chain_sweep(base, loops, unroll, prefix, kPermChains,
+            [idx](a64::Assembler& a, uint32_t nc) {
+                load_tbl_index(a, idx);
+                for (uint32_t i = 0; i < nc; ++i) a.movi(vr(i).s4(), Imm(i + 1));
+            },
+            [op, idx](a64::Assembler& a, uint32_t nc, uint32_t u) { op(a, vr(u % nc), idx); });
+    }
+}
+
 void run_fp_simd_tests(const BenchmarkParams& base_params) {
     const uint64_t loops  = base_params.loops;
     const uint32_t unroll = base_params.instructions_per_loop;
@@ -1154,6 +1229,9 @@ void run_fp_simd_tests(const BenchmarkParams& base_params) {
 
     section("Population count / POPCNT idiom");
     run_popcount_idiom_tests(base_params, loops, unroll);
+
+    section("Permutes (TBL vs ZIP / UZP / TRN / EXT / REV / DUP / INS)");
+    run_permute_tests(base_params, loops, unroll);
 }
 
 } // namespace arm64bench::gen
