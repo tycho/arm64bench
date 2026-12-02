@@ -1928,6 +1928,76 @@ static void run_addr_mode_tests(const BenchmarkParams& base) {
     free_pages(buf, bytes);
 }
 
+// ════════════════════════════════════════════════════════════════════════════
+// Section: 4 KiB aliasing between a store and a younger load
+// ════════════════════════════════════════════════════════════════════════════
+//
+// A core that checks a load against older stores on the low address bits
+// first (Intel's "4K aliasing") holds or replays a load whose page offset
+// matches a store's, though the addresses differ. Each link here stores to
+// [x0 + D] and then loads the next node from [x0], on a random 64-node ring
+// inside one 4 KiB block: the store and the load resolve their addresses
+// together, and they never overlap. D = 4096, 16384 or 65536 gives the store
+// the load's low 12 (14, 16) bits; D = 4096 + 8 or + 64 does not (a D under
+// 4096 would store into the ring). clk per link against the chain without
+// stores; STR q rows store 16 bytes, covering the load's offset too.
+//
+// M5: 3.0 clk on every row, aliased or not: no 4 KiB (or 16 KiB) aliasing.
+//
+// Oryon (X2): inferred, not counted: a field written at the same page offset
+// as one read soon after moved a native round trip by 10-20 ns in the
+// x86-on-Windows module, with placement as the only change.
+
+static void run_alias_tests(const BenchmarkParams& base) {
+    section("4 KiB aliasing (store to [x0 + D], then load [x0])");
+    constexpr size_t kBytes = 128 * 1024;
+    auto* buf = static_cast<uint8_t*>(alloc_pages(kBytes));
+    if (!buf) { fprintf(stderr, "alias: allocation failed\n"); return; }
+    commit_pages(buf, kBytes);
+    void* head = build_pointer_ring(buf, 4096, 64);
+    if (!head) { free_pages(buf, kBytes); return; }
+
+    const uint64_t loops  = scale_loops(1'000'000);
+    const uint32_t unroll = 16;
+    printf("  clk per link: the load (3-4 clk on L1) plus whatever the store costs it.\n\n");
+
+    char name[96];
+    {
+        auto fn = build_loop(loops, unroll,
+            [=](a64::Assembler& a) { a.mov(x0, Imm(reinterpret_cast<uintptr_t>(head))); },
+            [](a64::Assembler& a, uint32_t) { a.ldr(x0, ptr(x0)); });
+        run_one("alias no store; LDR x0, [x0]", fn, params_for(base, loops, unroll));
+    }
+    struct Delta { uint32_t d; const char* what; };
+    static const Delta deltas[] = {
+        { 4096,      "same low 12 bits" },
+        { 16384,     "same low 14 bits" },
+        { 65536,     "same low 16 bits" },
+        { 4096 + 8,  "next word" },
+        { 4096 + 64, "next line" },
+    };
+    for (const Delta& d : deltas) {
+        for (const bool wide : { false, true }) {
+            auto fn = build_loop(loops, unroll,
+                [=](a64::Assembler& a) {
+                    a.mov(x0, Imm(reinterpret_cast<uintptr_t>(head)));
+                    a.mov(x21, Imm(d.d));
+                    a.mov(x5, Imm(0x1234));
+                    a.movi(v5.d2(), Imm(0));
+                },
+                [wide](a64::Assembler& a, uint32_t) {
+                    if (wide) a.str(q5, ptr(x0, x21));
+                    else      a.str(x5, ptr(x0, x21));
+                    a.ldr(x0, ptr(x0));
+                });
+            snprintf(name, sizeof(name), "alias STR %s, [x0 + %5u] (%s)", wide ? "q" : "x",
+                     d.d, d.what);
+            run_one(name, fn, params_for(base, loops, unroll));
+        }
+    }
+    free_pages(buf, kBytes);
+}
+
 void run_pitfall_tests(const BenchmarkParams& base_params) {
     // Allocate a shared buffer for STNP, misaligned, and CAS tests.
     // 128MB covers all buffer sizes needed.
@@ -1946,6 +2016,7 @@ void run_pitfall_tests(const BenchmarkParams& base_params) {
     run_nontemporal_tests(base_params, buf, kBufSize);
     run_misaligned_tests(base_params, buf);
     run_addr_mode_tests(base_params);
+    run_alias_tests(base_params);
     run_cas_tests(base_params, buf);
     run_bfi_dependency_tests(base_params);
     run_jit_wx_tests(base_params);
