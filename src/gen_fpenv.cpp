@@ -826,6 +826,86 @@ static void run_minmax_row(const BenchmarkParams& base, const char* what, bool v
     run_one(name, fn, params_for(base, loops, unroll));
 }
 
+// ── NEP: does a scalar op wait for its destination? ──────────────────────────
+//
+// Under NEP a two-source op (FADD, FMUL, FDIV, FMAX..) takes the rest of its
+// result from its first source, FMADD from its addend: the destination's old
+// value is not an input. One-source ops (FABS, FRINT*, FSQRT, FCVT, SCVTF)
+// take it from the destination, so they wait for it by the architecture.
+//   same dest   16 ops writing d0/s0 from constant sources, none reading s0:
+//               throughput if the core ignores the old value, latency if not
+//   8 dests     the same over s0..s7 in turn (throughput, for comparison)
+//
+// Oryon (X2, ahdep micro): under NEP the two-source forms wait anyway, a
+// false dependency: FADD s 0.29 -> 3.43, FMUL s/d 0.29 -> 4.57, FDIV s
+// 1.14 -> 9.14, FMAX s 0.29 -> 2.29 clk; FMADD does not (0.29). M3 and M5
+// keep the two-source forms at throughput; all three wait on the one-source
+// forms (FRINTZ s ~3, FABS s ~2). So a translator emulating x86 scalar SSE
+// with NEP on Oryon writes the first source's register (copy it in first:
+// `mov v0.16b, v1.16b; fadd s0, s0, s2`).
+
+enum class NepOp { Fadd, Fmul, Fdiv, Fmax, FmulD, Fmadd, Fabs, Frintz, FmovS };
+
+static void emit_nep_op(a64::Assembler& a, NepOp op, uint32_t d) {
+    const Vec s  = vr(d).s(),  n  = vr(17).s(), m  = vr(18).s(), k = vr(19).s();
+    const Vec dd = vr(d).d(),  nd = vr(17).d(), md = vr(18).d();
+    switch (op) {
+    case NepOp::Fadd:   a.fadd(s, n, m); break;
+    case NepOp::Fmul:   a.fmul(s, n, m); break;
+    case NepOp::Fdiv:   a.fdiv(s, n, m); break;
+    case NepOp::Fmax:   a.fmax(s, n, m); break;
+    case NepOp::FmulD:  a.fmul(dd, nd, md); break;
+    case NepOp::Fmadd:  a.fmadd(s, n, m, k); break;
+    case NepOp::Fabs:   a.fabs(s, n); break;
+    case NepOp::Frintz: a.frintz(s, n); break;
+    case NepOp::FmovS:  a.fmov(s, n); break;
+    }
+}
+
+static void run_nep_dest_row(const BenchmarkParams& base, NepOp op, const char* label,
+                             bool nep, bool eight) {
+    const uint64_t loops  = scale_loops(kSysregLoops);
+    const uint32_t unroll = kSysregUnroll;
+    auto fn = build_fpenv_loop(loops, unroll,
+        [=](a64::Assembler& a) {
+            for (uint32_t i = 0; i < 8; ++i) fp_load(a, kFaddV, i, 0, 1.0f);
+            fp_load(a, kFaddV, 17, 0, 1.5f);
+            fp_load(a, kFaddV, 18, 0, 0.75f);
+            fp_load(a, kFaddV, 19, 0, 1.0f);
+            set_guest(a, nep ? kFpcrNEP : 0);
+            msr_fpcr(a, x21);
+        },
+        [=](a64::Assembler& a, uint32_t u) { emit_nep_op(a, op, eight ? (u & 7) : 0); });
+    char name[96];
+    snprintf(name, sizeof(name), "%-9s %-28s %s", nep ? "[NEP]" : "[default]", label,
+             eight ? "8 dests" : "same dest");
+    run_one(name, fn, params_for(base, loops, unroll));
+}
+
+static void run_nep_dest_tests(const BenchmarkParams& base) {
+    struct Row { NepOp op; const char* label; };
+    static const Row rows[] = {
+        { NepOp::Fadd,   "FADD s0, s25, s26"        },
+        { NepOp::Fmul,   "FMUL s0, s25, s26"        },
+        { NepOp::Fdiv,   "FDIV s0, s25, s26"        },
+        { NepOp::Fmax,   "FMAX s0, s25, s26"        },
+        { NepOp::FmulD,  "FMUL d0, d25, d26"        },
+        { NepOp::Fmadd,  "FMADD s0, s25, s26, s27"  },
+        { NepOp::Fabs,   "FABS s0, s25 (merges Rd)" },
+        { NepOp::Frintz, "FRINTZ s0, s25 (merges Rd)" },
+        { NepOp::FmovS,  "FMOV s0, s25 (writes all)" },
+    };
+    printf("\n  Does a scalar op wait for its destination's old value? \"same dest\" is\n"
+           "  16 ops into s0 from constant sources: throughput unless the old s0 is an\n"
+           "  input. Two-source ops merge from Rn under NEP, so waiting there is a\n"
+           "  false dependency; FABS / FRINTZ merge from Rd and wait by definition.\n\n");
+    for (const Row& r : rows) {
+        run_nep_dest_row(base, r.op, r.label, false, false);
+        run_nep_dest_row(base, r.op, r.label, true,  false);
+        run_nep_dest_row(base, r.op, r.label, true,  true);
+    }
+}
+
 static void run_afp_tests(const BenchmarkParams& base) {
     section("FEAT_AFP: scalar merging (NEP), FMAX/FMIN under AH");
     if (!cpu_has(CpuFeature::AFP)) {
@@ -847,6 +927,8 @@ static void run_afp_tests(const BenchmarkParams& base) {
         run_minmax_row(base, "FMIN v4f32", true,  true,  ah);
         run_minmax_row(base, "FMAX f64",   false, false, ah);
     }
+
+    run_nep_dest_tests(base);
 }
 
 // ── Public entry point ────────────────────────────────────────────────────────
