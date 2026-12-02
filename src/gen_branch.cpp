@@ -873,12 +873,127 @@ static void run_ind_unique_target_tests(const BenchmarkParams& base) {
 // Public entry point
 // ════════════════════════════════════════════════════════════════════════════
 
+// ── Conditional mispredict penalty ───────────────────────────────────────────
+//
+// Each group advances a xorshift64 state in x1 (six ALU ops) and branches on
+// one of its bits over an ADD. "random" tests bit 0 of the state: taken half
+// the time with no pattern a predictor can learn, so half the groups
+// mispredict. "always" runs the same code but tests a bit of x3 = 0 (always
+// taken); "CSINC" does the ADD branch-free (TST + CINC). The penalty per
+// mispredict is about 2 x (random - always), the time from resolving the
+// branch to useful work on the right path, which the ALU chain does not hide.
+//
+// Oryon (X2): about 11 cycles (zstd's counters in a translator).
+// M5 (Tier 2): always 6.0, random 13.1, CSINC 6.0 clk a group: about 14 clk.
+
+static void run_mispredict_tests(const BenchmarkParams& base) {
+    section("Conditional branch mispredict penalty (xorshift-driven)");
+    printf("  clk per group (xorshift step + branch). penalty per mispredict\n"
+           "  ~= 2 x (random - always): half the random branches mispredict.\n\n");
+    const uint64_t loops  = scale_loops(1'000'000);
+    const uint32_t unroll = 8;
+    enum class Kind { Random, Always, Csinc };
+    static const struct { Kind k; const char* label; } kinds[] = {
+        { Kind::Always, "TBZ always taken" },
+        { Kind::Random, "TBZ random (50%)" },
+        { Kind::Csinc,  "TST; CINC (no branch)" },
+    };
+    char name[80];
+    for (const auto& k : kinds) {
+        const Kind kind = k.k;
+        auto fn = build_loop(loops, unroll,
+            [](a64::Assembler& a) {
+                a.mov(x1, Imm(0x9E3779B97F4A7C15ull));
+                a.mov(x2, Imm(0));
+                a.mov(x3, Imm(0));
+            },
+            [kind](a64::Assembler& a, uint32_t) {
+                a.eor(x1, x1, x1, lsl(13));
+                a.eor(x1, x1, x1, lsr(7));
+                a.eor(x1, x1, x1, lsl(17));
+                if (kind == Kind::Csinc) {
+                    a.tst(x1, Imm(1));
+                    a.cinc(x2, x2, CondCode::kNE);
+                } else {
+                    Label skip = a.new_label();
+                    a.tbz(kind == Kind::Random ? x1 : x3, Imm(0), skip);
+                    a.add(x2, x2, Imm(1));
+                    a.bind(skip);
+                }
+            });
+        snprintf(name, sizeof(name), "mispredict %-22s (clk/group)", k.label);
+        run_one(name, fn, params_for(base, loops, unroll));
+    }
+}
+
+// ── Returns: RET against BR x30 ──────────────────────────────────────────────
+//
+// K call sites in one loop iteration call the same leaf by BL; the leaf
+// returns by RET (a return: the return-address stack predicts it) or by
+// BR x30 (an indirect branch to the same address, predicted by whatever
+// predicts indirect branches). With one site both are easy; with K sites
+// BR x30 has K targets in turn from one branch.
+//
+// A translator that leaves its own calls or returns by BR, or returns with
+// BR to save a balanced BL, gives up the return stack: 2.2% slower on a
+// Windows 11 boot on Oryon (X2) when lookup returns went by BR.
+//
+// M5 (Tier 2): RET 2.0 clk a call at every K; BR x30 1.5 at one or two
+// sites, falling to 1.03 at 32 (the BL + BR pair at the two-taken-branches
+// per clock rate): the indirect predictor uses the path, so BR x30 is not
+// mispredicted here and RET carries a bubble that BR does not. With 8-256
+// taken branches inside the leaf BR x30 costs 1.5-2.3 clk more than RET.
+
+static void run_return_kind_row(const BenchmarkParams& base, uint32_t sites,
+                                uint32_t inner, bool br) {
+    const uint64_t loops = scale_loops(8'000'000 / (sites * (inner + 1)));
+    Label leaf;
+    auto fn = build_loop(loops, sites,
+        [&leaf, br, inner](a64::Assembler& a) {
+            Label over = a.new_label();
+            leaf = a.new_label();
+            a.b(over);
+            a.align(AlignMode::kCode, 64);
+            a.bind(leaf);
+            a.add(x0, x0, Imm(1));
+            for (uint32_t i = 0; i < inner; ++i) {
+                Label next = a.new_label();
+                a.b(next);
+                a.bind(next);
+            }
+            if (br) a.br(x30); else a.ret(x30);
+            a.bind(over);
+            a.mov(x0, Imm(0));
+        },
+        [&leaf](a64::Assembler& a, uint32_t) { a.bl(leaf); });
+    char name[80];
+    snprintf(name, sizeof(name), "return by %-6s %2u sites, %3u B in leaf", br ? "BR x30" : "RET",
+             sites, inner);
+    run_one(name, fn, params_for(base, loops, sites));
+}
+
+static void run_return_kind_tests(const BenchmarkParams& base) {
+    section("Returns: RET vs BR x30 from K call sites to one leaf");
+    printf("  clk per call (BL, ADD, the leaf's taken branches, the return). The\n"
+           "  sites run in a fixed order, so the branch history before BR x30 names\n"
+           "  its caller; taken branches inside the leaf push that out of reach.\n\n");
+    for (const uint32_t k : { 1u, 2u, 4u, 8u, 16u, 32u })
+        for (const bool br : { false, true })
+            run_return_kind_row(base, k, 0, br);
+    printf("\n");
+    for (const uint32_t inner : { 8u, 32u, 64u, 128u, 256u })
+        for (const bool br : { false, true })
+            run_return_kind_row(base, 4, inner, br);
+}
+
 void run_branch_tests(const BenchmarkParams& base_params) {
     run_rsb_tests(base_params);
     run_indirect_pred_tests(base_params);
     run_ind_capacity_tests(base_params);
     run_ind_unique_target_tests(base_params);
     run_cond_branch_tests(base_params);
+    run_mispredict_tests(base_params);
+    run_return_kind_tests(base_params);
 }
 
 } // namespace arm64bench::gen
