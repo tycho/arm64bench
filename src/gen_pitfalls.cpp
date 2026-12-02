@@ -462,6 +462,30 @@ static void run_stlf_chain_tests(const BenchmarkParams& base) {
     };
     run_stlf_cases(base, loops, unroll, vec_store);
 
+    // A translator that keeps a guest vector register in memory and inserts
+    // into it with narrow stores (PINSRB, MOVSS to memory, a lane store)
+    // reloads the slot wide. Oryon stalls on these (the younger narrow store
+    // overlaps the older wide one, or the load needs several stores), and
+    // on a 4-byte reload of a just-stored 16-byte slot.
+    printf("\n  Narrow stores into a vector slot, then a reload of the slot:\n\n");
+    static const StlfCase partial[] = {
+        { "STR q; STRB [+3] -> LDR q; FMOV x,d",
+          [](A& a) { a.fmov(d0, x0); a.str(q0, ptr(x9)); a.strb(w0, ptr(x9, 3));
+                     a.ldr(q1, ptr(x9)); a.fmov(x0, d1); } },
+        { "STR q; STR s [+4] -> LDR q; FMOV x,d",
+          [](A& a) { a.fmov(d0, x0); a.str(q0, ptr(x9)); a.str(s0, ptr(x9, 4));
+                     a.ldr(q1, ptr(x9)); a.fmov(x0, d1); } },
+        { "4x STR w -> LDR q; FMOV x,d",
+          [](A& a) { a.str(w0, ptr(x9)); a.str(w0, ptr(x9, 4)); a.str(w0, ptr(x9, 8));
+                     a.str(w0, ptr(x9, 12)); a.ldr(q0, ptr(x9)); a.fmov(x0, d0); } },
+        { "FMOV d,x; STR q -> LDR w",
+          [](A& a) { a.fmov(d0, x0); a.str(q0, ptr(x9)); a.ldr(w0, ptr(x9)); } },
+        { "FMOV d,x; STR q -> LDR s; FMOV w,s",
+          [](A& a) { a.fmov(d0, x0); a.str(q0, ptr(x9)); a.ldr(s1, ptr(x9));
+                     a.fmov(w0, s1); } },
+    };
+    run_stlf_cases(base, loops, unroll, partial);
+
     printf("\n  Same size, other register file:\n\n");
     static const StlfCase cross[] = {
         { "FMOV d,x; STR d -> LDR x",
