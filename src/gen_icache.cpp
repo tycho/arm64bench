@@ -114,11 +114,61 @@ static void run_page_chain_sweep(const BenchmarkParams& base) {
     run_chain_sweep(base, kPageStride, "paged");
 }
 
+// ── Taken branches to the next instruction, over a growing footprint ────────
+//
+// N blocks in a row, each four independent ADDs (over x0-x6) and an ending:
+// a NOP, or `B +4` (an always-taken branch to the next instruction, as a
+// translator's unlinked exit slot is). Same addresses either way; clk per
+// block. Few blocks: the B costs only the taken-branch rate. Past what the
+// branch target buffers hold, an unpredicted B +4 is fetched as a fall-
+// through, which is the right path, yet a core may still resteer for it.
+//
+// Oryon (X2): a translator's unlinked `b +4` slots, as a NOP instead, cut a
+// workload's mispredicts from 11.05 M to 4.15 M (cycles -4%); generated
+// chains of 4-ADD blocks ending in a taken branch to the next block cost
+// ~1.0 clk a block to 1024 blocks and 2.7-3.0 from 2048 (NOP-ended 0.86).
+//
+// M5 (Tier 2): NOP and B +4 both 0.73-0.76 clk a block to 1024 blocks; from
+// 1536 the B +4 blocks climb (0.85, 1.4 at 2048, 1.9 at 3072-8192) while
+// the NOP blocks stay at 0.76 until the body outgrows L1I (1.53 at 320 KB,
+// against 2.9-3.2 with B +4).
+
+static const uint32_t kBlockCounts[] = {
+    16, 64, 256, 512, 1024, 1536, 2048, 3072, 4096, 8192, 16384, 32768,
+};
+
+static void run_next_branch_sweep(const BenchmarkParams& base) {
+    section("Taken B +4 against NOP, 4-ADD blocks, clk per block vs block count");
+    printf("  Each block: 4 independent ADDs and a NOP or a B to the next instruction.\n");
+    char name[80];
+    for (const uint32_t n : kBlockCounts) {
+        for (const bool branch : { false, true }) {
+            uint64_t loops = 4'000'000 / n;
+            if (loops < 2) loops = 2;
+            loops = scale_loops(loops);
+            auto fn = build_loop(loops, n,
+                [](a64::Assembler& a) { for (uint32_t i = 0; i < 7; ++i) a.mov(xr(i), Imm(i)); },
+                [branch](a64::Assembler& a, uint32_t u) {
+                    for (uint32_t k = 0; k < 4; ++k) {
+                        const auto& r = xr((u * 4 + k) % 7);
+                        a.add(r, r, Imm(1));
+                    }
+                    if (branch) { Label l = a.new_label(); a.b(l); a.bind(l); }
+                    else        a.nop();
+                });
+            snprintf(name, sizeof(name), "%-5s ends %5u blocks (%4u KB)",
+                     branch ? "B +4" : "NOP", n, n * 20 / 1024);
+            run_one(name, fn, params_for(base, loops, n));
+        }
+    }
+}
+
 // ── Entry point ───────────────────────────────────────────────────────────────
 
 void run_icache_tests(const BenchmarkParams& base_params) {
     run_code_size_sweep(base_params);
     run_page_chain_sweep(base_params);
+    run_next_branch_sweep(base_params);
 }
 
 } // namespace arm64bench::gen
