@@ -41,6 +41,7 @@
 #include <asmjit/core.h>
 #include <asmjit/a64.h>
 #include <cstdio>
+#include <cstring>
 
 #ifdef __APPLE__
 #include <pthread.h>
@@ -1789,6 +1790,144 @@ static void run_jit_wx_tests(const BenchmarkParams& base) {
 #endif
 }
 
+// ════════════════════════════════════════════════════════════════════════════
+// Section: load-to-use by addressing form; LDP against two LDRs
+// ════════════════════════════════════════════════════════════════════════════
+//
+// A dependent chain of L1 loads through a random ring of 256 nodes, 64 B
+// apart (16 KB, every node a different value, so no load-value prediction).
+// Each row rewrites the ring for its form: absolute next-node addresses for
+// the base-register forms, byte offsets from x20 for the indexed ones,
+// 8-byte indices for LSL #3, and for the pair rows two words that sum to the
+// next address (the second loaded value feeding an ADD, as a softmmu TLB's
+// comparator and addend do).
+//
+// Translators care because every guest access picks one of these forms:
+// a guest base or a TLB addend means [xb, xi] or [xb, wi, uxtw], and LDAPR /
+// STLR take only a base register, so an indexed ordered access needs an ADD
+// first. Oryon (X2) and M5 alike: [x] 3 clk, [xb, x] and [xb, w, uxtw] 4.
+// One LDP for the TLB pair in place of two LDRs made QEMU's softmmu 1-2%
+// faster on the M5 and 0.7-4% slower on Oryon (macro runs, cause unknown);
+// the pair rows and the stream rows are the micro side of that question.
+//
+// M5: [x], [x, #8], [x, xzr] 3.0; [xb, x], [xb, w, uxtw], [xb, x, lsl #3]
+// 4.0; ADD then LDR / LDAR / LDAPR 5.5 (the ADD costs 2.5, not 1). LDP with
+// the next address in its second register 4.0, in its first 3.0; LDP + ADD
+// and LDR + LDR + ADD both 5.5. Streams: LDP and LDR q 0.33 clk per 16 B,
+// two LDRs 0.67 (three loads per clock).
+
+static constexpr uint32_t kAddrNodes  = 256;
+static constexpr size_t   kAddrStride = 64;
+
+// Fills the ring: for node i (in visiting order) calls put(node, next).
+template<class F>
+static void fill_addr_ring(uint8_t* buf, F&& put) {
+    uint32_t order[kAddrNodes];
+    for (uint32_t i = 0; i < kAddrNodes; ++i) order[i] = i;
+    uint64_t st = kChaseSeed;
+    for (uint32_t i = kAddrNodes - 1; i > 0; --i) {
+        const uint32_t j = static_cast<uint32_t>(xorshift64(st) % (i + 1));
+        const uint32_t t = order[i]; order[i] = order[j]; order[j] = t;
+    }
+    for (uint32_t i = 0; i < kAddrNodes; ++i)
+        put(buf + order[i] * kAddrStride, buf + order[(i + 1) % kAddrNodes] * kAddrStride);
+}
+
+static void put_u64(uint8_t* at, uint64_t v) { memcpy(at, &v, sizeof(v)); }
+
+enum class RingKind { Abs, Off, Idx8, Sum };
+
+static void fill_ring_kind(uint8_t* buf, RingKind kind) {
+    const uintptr_t base = reinterpret_cast<uintptr_t>(buf);
+    uint64_t st = kChaseSeed ^ 0x5555;
+    fill_addr_ring(buf, [&](uint8_t* node, uint8_t* next) {
+        const uint64_t nx = reinterpret_cast<uintptr_t>(next);
+        switch (kind) {
+        case RingKind::Abs:  put_u64(node, nx); put_u64(node + 8, nx); break;
+        case RingKind::Off:  put_u64(node, nx - base); put_u64(node + 8, nx - base); break;
+        case RingKind::Idx8: put_u64(node, (nx - base) / 8); put_u64(node + 8, (nx - base) / 8); break;
+        case RingKind::Sum: {
+            const uint64_t k = xorshift64(st) & 0xFFFFFFF0ull;
+            put_u64(node, nx - k);
+            put_u64(node + 8, k);
+            break;
+        }
+        }
+    });
+}
+
+static void run_addr_mode_tests(const BenchmarkParams& base) {
+    section("Load-to-use by addressing form; LDP vs two LDRs");
+    const size_t bytes = kAddrNodes * kAddrStride;
+    auto* buf = static_cast<uint8_t*>(alloc_pages(bytes));
+    if (!buf) { fprintf(stderr, "addr-mode: allocation failed\n"); return; }
+    const uintptr_t base_addr = reinterpret_cast<uintptr_t>(buf);
+    const uint64_t loops  = scale_loops(1'000'000);
+    const uint32_t unroll = 16;
+
+    printf("  clk per link of a dependent L1 chain (the load, plus the ADD where\n"
+           "  the row has one). x20 = ring base.\n\n");
+
+    using A = a64::Assembler;
+    struct Form { const char* label; RingKind kind; bool lrcpc; void (*emit)(A&); };
+    static const Form forms[] = {
+        { "LDR x0, [x0]",                RingKind::Abs,  false, [](A& a) { a.ldr(x0, ptr(x0)); } },
+        { "LDR x0, [x0, #8]",            RingKind::Abs,  false, [](A& a) { a.ldr(x0, ptr(x0, 8)); } },
+        { "LDR x0, [x0, xzr]",           RingKind::Abs,  false, [](A& a) { a.ldr(x0, ptr(x0, xzr)); } },
+        { "LDR x0, [x20, x0]",           RingKind::Off,  false, [](A& a) { a.ldr(x0, ptr(x20, x0)); } },
+        { "LDR x0, [x20, w0, uxtw]",     RingKind::Off,  false, [](A& a) { a.ldr(x0, ptr(x20, w0, uxtw(0))); } },
+        { "LDR x0, [x20, x0, lsl #3]",   RingKind::Idx8, false, [](A& a) { a.ldr(x0, ptr(x20, x0, lsl(3))); } },
+        { "ADD x1, x20, x0; LDR [x1]",   RingKind::Off,  false, [](A& a) { a.add(x1, x20, x0); a.ldr(x0, ptr(x1)); } },
+        { "LDAR x0, [x0]",               RingKind::Abs,  false, [](A& a) { a.ldar(x0, ptr(x0)); } },
+        { "ADD x1, x20, x0; LDAR [x1]",  RingKind::Off,  false, [](A& a) { a.add(x1, x20, x0); a.ldar(x0, ptr(x1)); } },
+        { "LDAPR x0, [x0]",              RingKind::Abs,  true,  [](A& a) { a.ldapr(x0, ptr(x0)); } },
+        { "ADD x1, x20, x0; LDAPR [x1]", RingKind::Off,  true,  [](A& a) { a.add(x1, x20, x0); a.ldapr(x0, ptr(x1)); } },
+        { "LDP x1, x2, [x0]; ADD x0, x1, x2",           RingKind::Sum, false,
+          [](A& a) { a.ldp(x1, x2, ptr(x0)); a.add(x0, x1, x2); } },
+        { "LDR x1, [x0]; LDR x2, [x0, #8]; ADD",        RingKind::Sum, false,
+          [](A& a) { a.ldr(x1, ptr(x0)); a.ldr(x2, ptr(x0, 8)); a.add(x0, x1, x2); } },
+        { "LDP x1, x0, [x0] (next is the 2nd)",         RingKind::Abs, false,
+          [](A& a) { a.ldp(x1, x0, ptr(x0)); } },
+        { "LDP x0, x1, [x0] (next is the 1st)",         RingKind::Abs, false,
+          [](A& a) { a.ldp(x0, x1, ptr(x0)); } },
+    };
+    char name[96];
+    for (const Form& f : forms) {
+        if (f.lrcpc && !cpu_has(CpuFeature::LRCPC)) continue;
+        fill_ring_kind(buf, f.kind);
+        // Node 0 is on every ring: its address, or offset / index 0.
+        const uint64_t head = f.kind == RingKind::Abs || f.kind == RingKind::Sum ? base_addr : 0;
+        auto emit = f.emit;
+        auto fn = build_loop(loops, unroll,
+            [=](A& a) { a.mov(x20, Imm(base_addr)); a.mov(x0, Imm(head)); },
+            [emit](A& a, uint32_t) { emit(a); });
+        snprintf(name, sizeof(name), "ldlat %s", f.label);
+        run_one(name, fn, params_for(base, loops, unroll));
+    }
+    if (!cpu_has(CpuFeature::LRCPC)) skip_feature(CpuFeature::LRCPC, "LDAPR rows");
+
+    // Independent loads from L1: 16 bytes per LDP or per two LDRs, 8 pairs
+    // per iteration over one 128-byte block, clk per 16 bytes.
+    printf("\n  Independent L1 loads, clk per 16 bytes loaded:\n\n");
+    struct Stream { const char* label; void (*emit)(A&, int32_t); };
+    static const Stream streams[] = {
+        { "LDP x, x",         [](A& a, int32_t o) { a.ldp(x1, x2, ptr(x20, o)); } },
+        { "LDR x; LDR x",     [](A& a, int32_t o) { a.ldr(x1, ptr(x20, o)); a.ldr(x2, ptr(x20, o + 8)); } },
+        { "LDR q",            [](A& a, int32_t o) { a.ldr(q1, ptr(x20, o)); } },
+        { "LDP x, x; ADD x, x", [](A& a, int32_t o) { a.ldp(x1, x2, ptr(x20, o)); a.add(x3, x1, x2); } },
+        { "LDR; LDR; ADD x, x", [](A& a, int32_t o) { a.ldr(x1, ptr(x20, o)); a.ldr(x2, ptr(x20, o + 8)); a.add(x3, x1, x2); } },
+    };
+    for (const Stream& st : streams) {
+        auto emit = st.emit;
+        auto fn = build_loop(loops, unroll,
+            [=](A& a) { a.mov(x20, Imm(base_addr)); },
+            [emit](A& a, uint32_t u) { emit(a, static_cast<int32_t>((u % 8) * 16)); });
+        snprintf(name, sizeof(name), "ldst %-28s per 16 B", st.label);
+        run_one(name, fn, params_for(base, loops, unroll));
+    }
+    free_pages(buf, bytes);
+}
+
 void run_pitfall_tests(const BenchmarkParams& base_params) {
     // Allocate a shared buffer for STNP, misaligned, and CAS tests.
     // 128MB covers all buffer sizes needed.
@@ -1806,6 +1945,7 @@ void run_pitfall_tests(const BenchmarkParams& base_params) {
     run_tso_stream_tests(base_params, buf, kBufSize);
     run_nontemporal_tests(base_params, buf, kBufSize);
     run_misaligned_tests(base_params, buf);
+    run_addr_mode_tests(base_params);
     run_cas_tests(base_params, buf);
     run_bfi_dependency_tests(base_params);
     run_jit_wx_tests(base_params);
