@@ -22,6 +22,7 @@
 
 #include "gen_frontend.h"
 #include "gen_common.h"
+#include "timer.h"
 #include <cstdio>
 
 namespace arm64bench::gen {
@@ -426,6 +427,112 @@ static void run_branch_and_isb_tests(const BenchmarkParams& base, uint64_t loops
     }
 }
 
+// ── Generic timer reads ──────────────────────────────────────────────────────
+//
+// What a translator pays for x86 RDTSC done as `MRS CNTVCT_EL0`, and what it
+// gets: the counter's rate (measured against the OS clock, since not every
+// OS lets user mode read CNTFRQ_EL0) and how often two back-to-back reads
+// return the same value. A guest TSC must strictly increase, so an emulator
+// whose counter repeats has to force that.
+//
+// Oryon (X2): 19.2 MHz, 52 ns a tick; half of back-to-back reads (from C)
+// equal. Two ISB-ordered reads were 39 ns of a native call on the X2.
+// M5 (macOS): counts at 1 GHz (CNTFRQ_EL0 says so too) but moves in steps of
+// 41-42 counts, i.e. a 24 MHz counter scaled: 99.4% of back-to-back MRS
+// pairs equal, and reads a call apart change only every ~60. MRS 1 per clk;
+// ISB + MRS 39.5 clk.
+
+static JitPool::TestFn build_timer_helper(bool count_equal) {
+    CodeHolder code;
+    g_jit_pool->init_code_holder(code);
+    a64::Assembler a(&code);
+    const Imm cntvct(Predicate::SysReg::kCNTVCT_EL0);
+    if (!count_equal) {
+        a.mrs(x0, cntvct);
+        a.ret(x30);
+    } else {
+        // x0 = n pairs in; returns the number of pairs that read equal.
+        Label top = a.new_label();
+        a.mov(x3, Imm(0));
+        a.bind(top);
+        a.mrs(x1, cntvct);
+        a.mrs(x2, cntvct);
+        a.cmp(x1, x2);
+        a.cinc(x3, x3, CondCode::kEQ);
+        a.subs(x0, x0, Imm(1));
+        a.b_ne(top);
+        a.mov(x0, x3);
+        a.ret(x30);
+    }
+    return g_jit_pool->compile(code);
+}
+
+static void run_timer_tests(const BenchmarkParams& base, uint64_t loops) {
+    JitPool::TestFn rd = build_timer_helper(false);
+    JitPool::TestFn eq = build_timer_helper(true);
+    if (rd && eq) {
+        auto read = reinterpret_cast<uint64_t (*)()>(rd);
+        auto equal = reinterpret_cast<uint64_t (*)(uint64_t)>(eq);
+        const RawTick t0 = tick_now();
+        const uint64_t c0 = read();
+        RawTick t1;
+        do { t1 = tick_now(); } while (ticks_to_ns(t1 - t0) < 20'000'000);
+        const uint64_t c1 = read();
+        const double hz = static_cast<double>(c1 - c0) * 1e9 / ticks_to_ns_f(t1 - t0);
+        constexpr uint64_t kPairs = 100'000;
+        const uint64_t same = equal(kPairs);
+        // The step the value actually moves by: the smallest and the most
+        // common nonzero difference between successive reads, read far
+        // enough apart (a call each) that most of them differ.
+        constexpr int kReads = 20'000;
+        uint64_t prev = read(), min_step = ~0ull, steps = 0, sum = 0;
+        for (int i = 0; i < kReads; ++i) {
+            const uint64_t v = read();
+            if (v != prev) {
+                const uint64_t d = v - prev;
+                if (d < min_step) min_step = d;
+                sum += d;
+                ++steps;
+            }
+            prev = v;
+        }
+        printf("  CNTVCT_EL0 counts at %.1f MHz (%.2f ns a count); %.1f%% of back-to-back\n"
+               "  MRS pairs read the same value; successive reads one call apart move by\n"
+               "  at least %llu counts (%.1f on average over %llu changes).\n\n",
+               hz / 1e6, 1e9 / hz, 100.0 * static_cast<double>(same) / kPairs,
+               static_cast<unsigned long long>(min_step),
+               steps ? static_cast<double>(sum) / steps : 0.0,
+               static_cast<unsigned long long>(steps));
+    }
+    if (rd) g_jit_pool->release(rd);
+    if (eq) g_jit_pool->release(eq);
+
+    char name[80];
+    const Imm cntvct(Predicate::SysReg::kCNTVCT_EL0);
+    {
+        const uint32_t u = 16;
+        auto fn = build_loop(loops, u, no_setup,
+            [cntvct](a64::Assembler& a, uint32_t i) { a.mrs(xr(i % 8), cntvct); });
+        snprintf(name, sizeof(name), "MRS CNTVCT_EL0 tput  (%ux, clk per read)", u);
+        run_one(name, fn, params_for(base, loops, u));
+    }
+    {
+        const uint32_t u = 16;
+        auto fn = build_loop(loops, u, [](a64::Assembler& a) { a.mov(x0, Imm(0)); },
+            [cntvct](a64::Assembler& a, uint32_t) { a.mrs(x1, cntvct); a.add(x0, x0, x1); });
+        snprintf(name, sizeof(name), "MRS CNTVCT; ADD chain (%ux, clk per pair)", u);
+        run_one(name, fn, params_for(base, loops, u));
+    }
+    {
+        const uint32_t u = 8;
+        const uint64_t l = loops / 64;
+        auto fn = build_loop(l, u, no_setup,
+            [cntvct](a64::Assembler& a, uint32_t i) { a.isb(Imm(15)); a.mrs(xr(i % 8), cntvct); });
+        snprintf(name, sizeof(name), "ISB; MRS CNTVCT_EL0  (%ux, clk per pair)", u);
+        run_one(name, fn, params_for(base, l, u));
+    }
+}
+
 // ── Entry point ───────────────────────────────────────────────────────────────
 
 void run_frontend_tests(const BenchmarkParams& base_params) {
@@ -452,6 +559,9 @@ void run_frontend_tests(const BenchmarkParams& base_params) {
 
     section("Branch throughput and ISB");
     run_branch_and_isb_tests(base_params, loops, unroll);
+
+    section("Generic timer reads (CNTVCT_EL0)");
+    run_timer_tests(base_params, loops / 4);
 }
 
 } // namespace arm64bench::gen
